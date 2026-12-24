@@ -16,6 +16,7 @@ from db.database import get_db
 from db.repository import PassportRepository
 from services.export_service import ExportService
 from services.passport_processing import PassportProcessingService, PassportResult
+from services.ocr_retry import RETRY_FAILED, RETRY_NOTICE
 from services.pdf_processor import PdfProcessor
 from bot.keyboards import get_export_keyboard
 from utils.logger import get_logger
@@ -433,6 +434,7 @@ async def _process_incoming_image(
     status_msg: Message,
     *,
     response_prefix: str = "",
+    pending_retries: list | None = None,
     error_text: str = (
         "Не удалось распознать паспорт. "
         "Пожалуйста, попробуйте более чёткий снимок."
@@ -444,6 +446,14 @@ async def _process_incoming_image(
             incoming,
             notify_wait=lambda seconds: _notify_rate_limit(status_msg, seconds),
         )
+        if getattr(result, "retryable_rate_limit", False):
+            if pending_retries is not None:
+                pending_retries.append((incoming, status_msg, response_prefix))
+                await status_msg.edit_text(f"{response_prefix}Ожидает повторной обработки.")
+            else:
+                await status_msg.edit_text(RETRY_NOTICE)
+                _schedule_telegram_retry(incoming, status_msg, response_prefix)
+            return False
         await status_msg.edit_text(
             _format_telegram_result(result, response_prefix),
             parse_mode="HTML",
@@ -456,6 +466,16 @@ async def _process_incoming_image(
         except Exception:
             pass
         return False
+
+
+def _schedule_telegram_retry(incoming: IncomingImage, status_msg: Message, prefix: str) -> None:
+    service = _get_processing_service()
+
+    async def notify(result: PassportResult | None) -> None:
+        text = _format_telegram_result(result, prefix) if result is not None else f"{prefix}{RETRY_FAILED}"
+        await status_msg.answer(text, parse_mode="HTML")
+
+    service.retry_queue.schedule(incoming, service.process_image, notify)
 
 
 async def process_image(
@@ -512,6 +532,7 @@ async def process_pdf(
 
         await status_msg.edit_text(f"Обрабатываю PDF ({len(pages)} стр.)...")
 
+        pending_retries = []
         for image_bytes, page_index in pages:
             page_status = await message.reply(
                 f"Обрабатываю страницу {page_index + 1}..."
@@ -531,10 +552,16 @@ async def process_pdf(
                 incoming,
                 page_status,
                 response_prefix=f"Стр. {page_index + 1}\n",
+                pending_retries=pending_retries,
                 error_text=f"Страница {page_index + 1}: ошибка распознавания",
             )
 
-        await status_msg.edit_text(f"PDF обработан ({len(pages)} стр.)")
+        summary = f"PDF обработан ({len(pages)} стр.)"
+        if pending_retries:
+            summary += f"\n\n{RETRY_NOTICE}"
+        await status_msg.edit_text(summary)
+        for incoming, page_status, prefix in pending_retries:
+            _schedule_telegram_retry(incoming, page_status, prefix)
 
     except Exception as e:
         logger.error("PDF processing failed", error=str(e))

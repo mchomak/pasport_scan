@@ -24,6 +24,10 @@ logger = get_logger(__name__)
 debug_log = get_file_logger("hybrid.debug")
 
 
+class OpenRouterRateLimited(Exception):
+    """The primary OCR provider rejected this image with HTTP 429."""
+
+
 class HybridResult:
     """Result from hybrid OCR pipeline."""
 
@@ -35,6 +39,7 @@ class HybridResult:
         field_providers: Optional[dict] = None,
         per_module_data: Optional[dict] = None,
         modules_attempted: Optional[List[str]] = None,
+        rate_limited: bool = False,
     ):
         self.passport_data = passport_data
         self.modules_used = modules_used
@@ -42,6 +47,7 @@ class HybridResult:
         self.field_providers = field_providers or {}
         self.per_module_data: dict[str, PassportData] = per_module_data or {}
         self.modules_attempted = modules_attempted or []
+        self.rate_limited = rate_limited
 
 
 class HybridRecognizer:
@@ -253,8 +259,12 @@ class HybridRecognizer:
             result = await self.openrouter_provider.recognize_passport(
                 image_bytes, mime_type
             )
+            if not result.success and result.raw_response.get("status_code") == 429:
+                raise OpenRouterRateLimited()
             if result.success and result.passport_data:
                 return result.passport_data
+        except OpenRouterRateLimited:
+            raise
         except Exception as e:
             logger.error("OpenRouter failed", error_type=type(e).__name__)
         return None
@@ -323,6 +333,7 @@ class HybridRecognizer:
         raw_responses: dict = {}
         field_providers: dict = {}
         per_module_data: dict[str, PassportData] = {}
+        rate_limited = False
 
         priority = settings.get_module_priority()
         total = len(priority)
@@ -341,7 +352,11 @@ class HybridRecognizer:
 
             method = getattr(self, method_name)
             modules_attempted.append(module_key)
-            mod_data = await method(image_bytes, mime_type)
+            try:
+                mod_data = await method(image_bytes, mime_type)
+            except OpenRouterRateLimited:
+                rate_limited = True
+                continue
 
             if mod_data:
                 mod_data = self._clean_passport_data(mod_data)
@@ -397,4 +412,5 @@ class HybridRecognizer:
             field_providers=field_providers,
             per_module_data=per_module_data,
             modules_attempted=modules_attempted,
+            rate_limited=rate_limited,
         )

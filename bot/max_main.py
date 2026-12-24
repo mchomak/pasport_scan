@@ -188,9 +188,9 @@ async def main(
         with suppress(Exception):
             await _close_object(dispatcher, "stop_polling")
         with suppress(Exception):
-            await _close_object(bot, "close_session")
-        with suppress(Exception):
             await runtime.close()
+        with suppress(Exception):
+            await _close_object(bot, "close_session")
 
 
 if __name__ == "__main__":

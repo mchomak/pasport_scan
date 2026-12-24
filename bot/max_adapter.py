@@ -23,6 +23,7 @@ except ImportError:  # pragma: no cover - maxapi brings aiohttp in production.
     _AIOHTTP_CLIENT_SESSION_TYPE = None
 
 from core.messaging import IncomingImage, MessengerSource
+from services.ocr_retry import RETRY_FAILED, RETRY_NOTICE
 def _get_logger() -> Any:
     try:
         from utils.logger import get_logger
@@ -660,6 +661,7 @@ async def handle_message(
     message = _message_from_event(event)
     bot = bot or _first_present(_value(event, "bot"), _value(message, "bot"))
     processed: list[Any] = []
+    pending: list[IncomingImage] = []
 
     try:
         attachments = extract_attachments(message)
@@ -702,6 +704,9 @@ async def handle_message(
             try:
                 incoming = build_incoming_image(event, attachment, content)
                 result = await service.process_image(incoming)
+                if _value(result, "retryable_rate_limit", False):
+                    pending.append(incoming)
+                    continue
                 if _value(result, "success", True) is False:
                     await _safe_answer(message, format_max_result(result), bot)
                     continue
@@ -710,6 +715,16 @@ async def handle_message(
             except Exception as exc:
                 _log_error("MAX image processing failed", exc)
                 await _safe_answer(message, PROCESSING_ERROR_MESSAGE, bot)
+        if pending:
+            await _safe_answer(message, RETRY_NOTICE, bot)
+
+            async def notify_retry(result: Any | None) -> None:
+                await _safe_answer(
+                    message, format_max_result(result) if result is not None else RETRY_FAILED, bot
+                )
+
+            for incoming in pending:
+                service.retry_queue.schedule(incoming, service.process_image, notify_retry)
     except Exception as exc:
         _log_error("MAX message handling failed", exc)
         await _safe_answer(message, PROCESSING_ERROR_MESSAGE, bot)

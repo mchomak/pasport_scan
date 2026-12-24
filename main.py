@@ -111,9 +111,9 @@ async def main():
                 await web_task
             except Exception as e:
                 logger.error("Web server shutdown failed", error=str(e))
+        await runtime.close()
         if bot is not None:
             await bot.session.close()
-        await runtime.close()
         logger.info("Shutdown complete")
 
 

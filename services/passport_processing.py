@@ -14,6 +14,7 @@ from ocr.models import PassportData
 from ocr.openrouter import OpenRouterProvider
 from ocr.provider import get_ocr_provider
 from services.image_processor import ImageProcessor
+from services.ocr_retry import RetryQueue
 from utils.passport_formatter import (
     format_passport_type1,
     format_passport_type2,
@@ -40,6 +41,7 @@ class PassportResult:
     record_id: str | None = None
     source: MessengerSource | None = None
     modules_used: tuple[str, ...] = ()
+    retryable_rate_limit: bool = False
 
     @property
     def details_text(self) -> str:
@@ -93,6 +95,7 @@ class PassportProcessingService:
             rpm=getattr(self._settings, "openrouter_rpm", 0)
         )
         self._started = False
+        self.retry_queue = RetryQueue()
 
     async def start(self) -> None:
         """Create provider clients and the hybrid recognizer once."""
@@ -120,6 +123,7 @@ class PassportProcessingService:
 
     async def close(self) -> None:
         """Close provider HTTP clients; safe to call more than once."""
+        await self.retry_queue.close()
         if not self._started and not (
             self._yandex_provider or self._openrouter_provider
         ):
@@ -161,6 +165,7 @@ class PassportProcessingService:
         result, hybrid_result, passport_data = await self._recognize(
             incoming.content,
             notify_wait,
+            retry_on_rate_limit=True,
         )
 
         if not result.success:
@@ -209,6 +214,8 @@ class PassportProcessingService:
         self,
         image_bytes: bytes,
         notify_wait: NotifyWait | None,
+        *,
+        retry_on_rate_limit: bool = False,
     ) -> tuple[PassportResult, Any, PassportData]:
         await self.start()
         priority = self._settings.get_module_priority()
@@ -217,6 +224,16 @@ class PassportProcessingService:
 
         normalized_bytes, mime_type = self._image_processor.normalize_image(image_bytes)
         hybrid_result = await self._recognizer.recognize(normalized_bytes, mime_type)
+        if retry_on_rate_limit and getattr(hybrid_result, "rate_limited", False):
+            return (
+                PassportResult(
+                    format1="", format2="", details="", structured_details={},
+                    recognition_state="rate_limited", quality_score=0, success=False,
+                    retryable_rate_limit=True,
+                ),
+                None,
+                PassportData(),
+            )
         passport_data = hybrid_result.passport_data
         if not passport_data.gender:
             inferred = infer_gender(passport_data.middle_name, passport_data.surname)
